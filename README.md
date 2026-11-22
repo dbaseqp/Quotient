@@ -334,6 +334,8 @@ name = "inject01"
 pw = "password"
 ```
 
+A local session is a login authenticated by a `name` and `pw` entry in the TOML `event.conf` above. Changing that user's `pw` invalidates their existing local cookies; restoring the old password can make them valid again until they expire. LDAP and OIDC sessions are unaffected by local password changes. To invalidate all existing cookies, including LDAP and OIDC ones, delete `config/COOKIEKEY` and restart Quotient.
+
 #### Environment Configuration
 
 The IP address of the target box should be the IP the scoring engine will use. To templatize the IP address, use an underscore `_` in place of the part of the IP address that will be unique per team. This is the "Identifier" that you must specify through the Admin UI per team. The scoring engine will replace the underscore with the "Identifier" to create the unique target address for each team. If the target should use a DNS name, you can specify that by setting `ip` field to the DNS name (which will be used for all checks under the box) or using the `target` field at the individual check level. Template the DNS name with an underscore `_` in place of the part of the DNS name that will be unique per team.
