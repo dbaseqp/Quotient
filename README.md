@@ -361,6 +361,7 @@ ip = "10.100.1_.2"
 
         [[box.web.url]] # some checks have components you need to include
         path = "/index.html"
+        status = 200
 
         [[box.web.url]]
         path = "/admin"
@@ -440,7 +441,7 @@ port = 53
 
 #### Web Check
 
-HTTP/HTTPS request with optional status code and content matching. The check sends browser-style `Accept` and `Accept-Language` headers along with a random `User-Agent`.
+HTTP/HTTPS request. Each URL needs a `status`, a `regex`, or both; a URL with neither is rejected at config load, so the server will not start with one. The check sends browser-style `Accept` and `Accept-Language` headers along with a random `User-Agent`.
 
 ```toml
 [[box.web]]
@@ -450,8 +451,8 @@ scheme = "https"  # "http" or "https"
 
     [[box.web.url]]
     path = "/index.html"
-    status = 200     # Expected status code (optional)
-    regex = "Welcome"  # Content regex (optional)
+    status = 200     # Expected status code
+    regex = "Welcome"  # Content regex
 
     [[box.web.url]]
     path = "/admin"
@@ -460,6 +461,10 @@ scheme = "https"  # "http" or "https"
 
 **Default port:** 80 (http) or 443 (https)
 **Default scheme:** http
+
+**Redirects:** by default, the check does not follow redirects. It evaluates the original 3xx response against the URL's `status` and `regex`. To follow redirects for one check, set `followredirects = true` under its `[[box.web]]` entry. Opted-in checks still stop at a different hostname and retain the 10-redirect limit.
+
+**Upgrade note:** checks that expect the final response after a same-host redirect (such as `/` to `/login` or HTTP to HTTPS) need `followredirects = true` or a URL that points directly to the final endpoint. To check the redirect itself, leave following off and set the expected 3xx status.
 
 #### SSH Check
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -151,6 +152,73 @@ func TestWebRun_ActualExecution(t *testing.T) {
 				assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
 				if tt.expectedError != "" {
 					assert.Contains(t, result.Error, tt.expectedError, "error message mismatch")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("check timed out")
+			}
+		})
+	}
+}
+
+func TestWebRun_Redirects(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer healthy.Close()
+	healthyPort := healthy.Listener.Addr().(*net.TCPAddr).Port
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same-host":
+			http.Redirect(w, r, "/landing", http.StatusFound)
+		case "/other-host":
+			// localhost is a different hostname from the 127.0.0.1 the check targets.
+			http.Redirect(w, r, fmt.Sprintf("http://localhost:%d/", healthyPort), http.StatusFound)
+		case "/loop":
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer target.Close()
+	port := target.Listener.Addr().(*net.TCPAddr).Port
+
+	tests := []struct {
+		name      string
+		path      string
+		follow    bool
+		status    int
+		wantPass  bool
+		wantError string
+		wantDebug string
+	}{
+		{name: "same host redirect refused by default", path: "/same-host", status: 200, wantError: "status returned by webserver was incorrect"},
+		{name: "default checks the redirect response", path: "/same-host", status: 302, wantPass: true},
+		{name: "opt-in follows same host redirect", path: "/same-host", follow: true, status: 200, wantPass: true},
+		{name: "opt-in still refuses other host", path: "/other-host", follow: true, status: 200, wantError: "status returned by webserver was incorrect", wantDebug: "(redirect to http://localhost:"},
+		{name: "opt-in bounds redirect loops", path: "/loop", follow: true, status: 200, wantError: "web request errored out"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			check := &Web{
+				Service: Service{Target: "127.0.0.1", Port: port, Timeout: 5},
+				Scheme:  "http",
+				Url:     []urlData{{Path: tt.path, Status: tt.status}},
+			}
+			if tt.follow {
+				_, err := toml.Decode("followredirects = true", check)
+				require.NoError(t, err)
+			}
+
+			resultsChan := make(chan Result, 1)
+			check.Run(1, "01", 1, resultsChan)
+
+			select {
+			case result := <-resultsChan:
+				assert.Equal(t, tt.wantPass, result.Status, "debug: %s", result.Debug)
+				if !tt.wantPass {
+					assert.Contains(t, result.Error, tt.wantError)
+					assert.Contains(t, result.Debug, tt.wantDebug)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("check timed out")

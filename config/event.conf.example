@@ -90,6 +90,8 @@
     Display = "https"
     Scheme = "https"
     Port = 443
+    # Redirects are judged as 3xx responses unless this check opts in.
+    # FollowRedirects = true  # follow same-host redirects only
     [[Box.Web.Url]]
       Path = "/"
       Status = 200
