@@ -195,7 +195,7 @@ OIDCRedGroups = ["quotient-red"]
 OIDCTeamGroups = ["quotient-teams"]
 OIDCInjectGroups = ["quotient-inject-managers"]
 
-# Token expiry in seconds (defaults shown)
+# Server-side Quotient OIDC session lifetime in seconds (defaults shown)
 OIDCRefreshTokenExpiryTeam = 86400     # 1 day
 OIDCRefreshTokenExpiryAdmin = 2592000  # 30 days
 OIDCRefreshTokenExpiryRed = 172800     # 2 days
@@ -204,6 +204,10 @@ OIDCRefreshTokenExpiryInject = 86400   # 1 day
 # UI option
 OIDCDisableLocalLogin = false
 ```
+
+Each OIDC sign-in creates a separate Quotient session. Signing out revokes that
+session without signing out other browsers or the identity provider. After
+upgrading from username-based sessions, OIDC users need to sign in again.
 
 ##### How OIDC users are placed on a team
 

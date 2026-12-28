@@ -104,7 +104,7 @@ var errIdentityUnavailable = errors.New("identity temporarily unavailable")
 
 // resolveIdentity turns an authenticated username and auth source into roles
 // and a team.
-func (a *API) resolveIdentity(username string, authSource string) (Identity, error) {
+func (a *API) resolveIdentity(ctx context.Context, username, authSource, oidcSessionID string) (Identity, error) {
 	id := Identity{Username: username}
 
 	// teamFor carries what this auth source needs to pick the team: the OIDC
@@ -113,13 +113,14 @@ func (a *API) resolveIdentity(username string, authSource string) (Identity, err
 
 	switch authSource {
 	case "oidc":
-		userInfo, exists, err := a.GetOIDCUserInfo(username)
+		userInfo, err := a.oidcUserInfo(ctx, oidcSessionID)
 		if err != nil {
 			return Identity{}, fmt.Errorf("%w: %w", errIdentityUnavailable, err)
 		}
-		if !exists {
+		if userInfo == nil {
 			return Identity{}, errors.New("OIDC session expired - please login again")
 		}
+		id.Username = userInfo.Username
 		id.Roles = userInfo.Roles
 		groups := userInfo.Groups
 		teamFor = func(teams []db.TeamSchema) (db.TeamSchema, error) {
@@ -160,14 +161,14 @@ func (a *API) resolveIdentity(username string, authSource string) (Identity, err
 
 	teams, err := a.eng.DB.GetTeams()
 	if err != nil {
-		return Identity{}, fmt.Errorf("failed to list teams while resolving %q: %w", username, err)
+		return Identity{}, fmt.Errorf("failed to list teams while resolving %q: %w", id.Username, err)
 	}
 
 	team, err := teamFor(teams)
 	if err != nil {
 		// Not fatal: the user can still read the public scoreboard.
 		slog.Error("user holds the team role but no team could be resolved",
-			"username", username, "auth_source", authSource, "err", err)
+			"username", id.Username, "auth_source", authSource, "err", err)
 		return id, nil
 	}
 
