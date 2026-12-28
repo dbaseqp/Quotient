@@ -27,12 +27,15 @@ BindAddress = "127.0.0.1"
 		require.NoError(t, live.Reload(path))
 	}
 	a := &API{conf: live}
+	server := httptest.NewServer(http.HandlerFunc(a.Login))
+	t.Cleanup(server.Close)
 	login := func(body string) *http.Cookie {
 		t.Helper()
-		rec := httptest.NewRecorder()
-		a.Login(rec, httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body)))
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		cookies := rec.Result().Cookies()
+		res, err := server.Client().Post(server.URL+"/api/login", "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		defer res.Body.Close()
+		require.Equal(t, http.StatusOK, res.StatusCode)
+		cookies := res.Cookies()
 		require.Len(t, cookies, 1)
 		return cookies[0]
 	}

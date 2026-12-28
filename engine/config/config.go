@@ -220,6 +220,30 @@ type Red User
 type Team User
 type Inject User
 
+// LocalUsers yields each configured local account and its role.
+func (conf *ConfigSettings) LocalUsers(yield func(string, User) bool) {
+	for _, admin := range conf.Admin {
+		if !yield("admin", User(admin)) {
+			return
+		}
+	}
+	for _, team := range conf.Team {
+		if !yield("team", User(team)) {
+			return
+		}
+	}
+	for _, red := range conf.Red {
+		if !yield("red", User(red)) {
+			return
+		}
+	}
+	for _, inject := range conf.Inject {
+		if !yield("inject", User(inject)) {
+			return
+		}
+	}
+}
+
 type Box struct {
 	Name string
 	IP   string
@@ -324,30 +348,18 @@ func checkConfig(conf *ConfigSettings) error {
 	}
 
 	localNames := make(map[string]string)
-	checkLocalUser := func(role string, user User) {
+	for role, user := range conf.LocalUsers {
 		if user.Name == "" || user.Pw == "" {
 			errResult = errors.Join(errResult, fmt.Errorf("%s %q missing required property", role, user.Name))
 		}
 		if user.Name == "" {
-			return
+			continue
 		}
 		if other, exists := localNames[user.Name]; exists {
 			errResult = errors.Join(errResult, fmt.Errorf("duplicate local username %q (%s and %s)", user.Name, other, role))
 		} else {
 			localNames[user.Name] = role
 		}
-	}
-	for _, admin := range conf.Admin {
-		checkLocalUser("admin", User(admin))
-	}
-	for _, red := range conf.Red {
-		checkLocalUser("red", User(red))
-	}
-	for _, team := range conf.Team {
-		checkLocalUser("team", User(team))
-	}
-	for _, inject := range conf.Inject {
-		checkLocalUser("inject", User(inject))
 	}
 
 	// optional settings, set defaults
