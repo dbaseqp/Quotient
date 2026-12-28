@@ -60,13 +60,14 @@ func TestDownloadAllSubmissions(t *testing.T) {
 	require.NoError(t, err, "failed to create inject")
 	t.Logf("Created inject ID: %d", inject.ID)
 
-	// Create 2 submission versions
-	for v := 1; v <= 2; v++ {
+	// Older Linux uploads can have names that are not portable ZIP components.
+	filenames := []string{"report_v1.pdf", "Summary?.pdf"}
+	for i, filename := range filenames {
+		v := i + 1
 		dir := filepath.Join("submissions", fmt.Sprintf("%d/%d/%d", inject.ID, team.ID, v))
 		err := os.MkdirAll(dir, 0750)
 		require.NoError(t, err, "failed to create dir")
 
-		filename := fmt.Sprintf("report_v%d.pdf", v)
 		err = os.WriteFile(filepath.Join(dir, filename), []byte(fmt.Sprintf("content %d", v)), 0644)
 		require.NoError(t, err, "failed to write file")
 
@@ -103,13 +104,19 @@ func TestDownloadAllSubmissions(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, zipReader.File, 2)
 
-	// Verify files are in ZIP with correct content
+	exported := make(map[string]string)
 	for _, f := range zipReader.File {
-		rc, _ := f.Open()
-		content, _ := io.ReadAll(rc)
+		rc, err := f.Open()
+		require.NoError(t, err)
+		content, err := io.ReadAll(rc)
+		require.NoError(t, err)
 		require.NoError(t, rc.Close())
-		assert.Contains(t, string(content), "content")
+		exported[f.Name] = string(content)
 	}
+	require.Equal(t, map[string]string{
+		team.Name + "_v1/report_v1.pdf": "content 1",
+		team.Name + "_v2/submission":    "content 2",
+	}, exported)
 }
 
 func TestDownloadAllSubmissions_MultipleTeamsSameFilename(t *testing.T) {
