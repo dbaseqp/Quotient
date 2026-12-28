@@ -271,7 +271,7 @@ func (conf *ConfigSettings) SetConfig(path string) error {
 
 	// check the configuration and set defaults
 	if err := checkConfig(&tempConf); err != nil {
-		return fmt.Errorf("configuration file ("+path+") is invalid:", err)
+		return fmt.Errorf("configuration file (%s) is invalid: %w", path, err)
 	}
 
 	// if we're here, the config is valid
@@ -323,26 +323,31 @@ func checkConfig(conf *ConfigSettings) error {
 		}
 	}
 
-	// check top level configs
-	for _, admin := range conf.Admin {
-		if admin.Name == "" || admin.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("admin "+admin.Name+" missing required property"))
+	localNames := make(map[string]string)
+	checkLocalUser := func(role string, user User) {
+		if user.Name == "" || user.Pw == "" {
+			errResult = errors.Join(errResult, fmt.Errorf("%s %q missing required property", role, user.Name))
 		}
+		if user.Name == "" {
+			return
+		}
+		if other, exists := localNames[user.Name]; exists {
+			errResult = errors.Join(errResult, fmt.Errorf("duplicate local username %q (%s and %s)", user.Name, other, role))
+		} else {
+			localNames[user.Name] = role
+		}
+	}
+	for _, admin := range conf.Admin {
+		checkLocalUser("admin", User(admin))
 	}
 	for _, red := range conf.Red {
-		if red.Name == "" || red.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("red "+red.Name+" missing required property"))
-		}
+		checkLocalUser("red", User(red))
 	}
 	for _, team := range conf.Team {
-		if team.Name == "" || team.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("team "+team.Name+" missing required property"))
-		}
+		checkLocalUser("team", User(team))
 	}
 	for _, inject := range conf.Inject {
-		if inject.Name == "" || inject.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("inject "+inject.Name+" missing required property"))
-		}
+		checkLocalUser("inject", User(inject))
 	}
 
 	// optional settings, set defaults

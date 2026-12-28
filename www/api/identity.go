@@ -104,7 +104,7 @@ var errIdentityUnavailable = errors.New("identity temporarily unavailable")
 
 // resolveIdentity turns an authenticated username and auth source into roles
 // and a team.
-func (a *API) resolveIdentity(username string, authSource string) (Identity, error) {
+func (a *API) resolveIdentity(username, authSource, localRole string) (Identity, error) {
 	id := Identity{Username: username}
 
 	// teamFor carries what this auth source needs to pick the team: the OIDC
@@ -132,8 +132,8 @@ func (a *API) resolveIdentity(username string, authSource string) (Identity, err
 
 	case "local":
 		roles := a.localRoles(username)
-		if len(roles) == 0 {
-			return Identity{}, errors.New("local user has no roles")
+		if len(roles) != 1 || roles[0] != localRole {
+			return Identity{}, errors.New("local account role does not match session; sign in again")
 		}
 		id.Roles = roles
 		// A local team account's username is the team name.
