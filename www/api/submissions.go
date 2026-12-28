@@ -2,6 +2,7 @@ package api
 
 import (
 	"archive/zip"
+	"cmp"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,10 +11,40 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dbaseqp/Quotient/engine/db"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
+
+func portableSubmissionComponent(name string) bool {
+	if len(name) == 0 || len(name) > 255 || !utf8.ValidString(name) ||
+		name[0] == ' ' || name[len(name)-1] == ' ' || name[len(name)-1] == '.' {
+		return false
+	}
+	if strings.ContainsAny(name, `/\:*?"<>|`) || strings.ContainsFunc(name, unicode.IsControl) {
+		return false
+	}
+
+	// Windows device names are reserved even with an extension.
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return false
+	}
+	if strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT") {
+		switch stem[3:] {
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+			return false
+		}
+	}
+	return true
+}
 
 func (a *API) CreateSubmission(w http.ResponseWriter, r *http.Request) {
 	// Judge the submission by when it arrived, not when a large upload finished.
@@ -51,6 +82,11 @@ func (a *API) CreateSubmission(w http.ResponseWriter, r *http.Request) {
 	}
 	// nolint:errcheck
 	defer file.Close()
+
+	if !portableSubmissionComponent(fileHeader.Filename) {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid submission filename"})
+		return
+	}
 
 	submission := db.SubmissionSchema{
 		TeamID:             teamID,
@@ -177,6 +213,39 @@ func (a *API) DownloadSubmissionFile(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var submissionZIPFold = cases.Fold()
+
+func submissionZIPName(s db.SubmissionSchema, usedDirs map[string]struct{}) string {
+	// Allocate one directory per entry so teams and duplicate versions cannot alias on extraction.
+	claim := func(dir string) bool {
+		// Account for both Windows uppercase matching and Unicode caseless matching.
+		key := norm.NFC.String(submissionZIPFold.String(strings.ToUpper(norm.NFD.String(dir))))
+		if _, ok := usedDirs[key]; ok {
+			return false
+		}
+		usedDirs[key] = struct{}{}
+		return true
+	}
+
+	var dir string
+	if portableSubmissionComponent(s.Team.Name) {
+		dir = fmt.Sprintf("%s_v%d", s.Team.Name, s.Version)
+	}
+	if !portableSubmissionComponent(dir) || !claim(dir) {
+		fallback := fmt.Sprintf("team-%d_v%d", s.TeamID, s.Version)
+		dir = fallback
+		for suffix := 2; !claim(dir); suffix++ {
+			dir = fallback + "-" + strconv.Itoa(suffix)
+		}
+	}
+
+	name := s.SubmissionFileName
+	if !portableSubmissionComponent(name) {
+		name = "submission"
+	}
+	return dir + "/" + name
+}
+
 func (a *API) DownloadAllSubmissions(w http.ResponseWriter, r *http.Request) {
 	temp, err := strconv.ParseUint(r.PathValue("id"), 10, 32)
 	if err != nil {
@@ -209,7 +278,17 @@ func (a *API) DownloadAllSubmissions(w http.ResponseWriter, r *http.Request) {
 	// nolint:errcheck
 	defer zipWriter.Close()
 
-	// SubmissionFileName is validated by os.Root at upload time; Team.Name is admin-controlled.
+	// The DB does not order submissions; give colliding names stable precedence.
+	slices.SortFunc(submissions, func(a, b db.SubmissionSchema) int {
+		if order := cmp.Compare(a.TeamID, b.TeamID); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(a.Version, b.Version); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.SubmissionFileName, b.SubmissionFileName)
+	})
+	usedDirs := make(map[string]struct{}, len(submissions))
 	for _, submission := range submissions {
 		baseDir := fmt.Sprintf("submissions/%d/%d/%d", injectID, submission.TeamID, submission.Version)
 		file, err := SafeOpen(baseDir, submission.SubmissionFileName)
@@ -217,11 +296,7 @@ func (a *API) DownloadAllSubmissions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		zipPath := filepath.Join(
-			fmt.Sprintf("%s_v%d", submission.Team.Name, submission.Version),
-			submission.SubmissionFileName,
-		)
-
+		zipPath := submissionZIPName(submission, usedDirs)
 		zipEntry, err := zipWriter.Create(zipPath)
 		if err != nil {
 			slog.Error("failed to create zip entry", "path", zipPath, "error", err)

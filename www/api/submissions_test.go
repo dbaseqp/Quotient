@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,4 +101,49 @@ func TestCreateSubmissionRejectsUnopenedAndUnknownInjects(t *testing.T) {
 	subs, err := a.eng.DB.GetSubmissionsForInject(inject.ID)
 	require.NoError(t, err)
 	assert.Empty(t, subs)
+}
+
+func TestPortableSubmissionComponent(t *testing.T) {
+	for _, name := range []string{"report.pdf", "Team A", "résumé.txt", ".notes", "COM10.txt", strings.Repeat("a", 255)} {
+		assert.True(t, portableSubmissionComponent(name), "%q should be portable", name)
+	}
+	for _, name := range []string{
+		"", ".", "..", "sub/report.pdf", `sub\report.pdf`, "report:notes", "report?",
+		"report ", " report", "report.", "report\x00", "report\x1f", "report\xff",
+		"nUl.txt", "CON .txt", "COM¹.txt", "lpt9.txt", "CONOUT$", strings.Repeat("a", 256),
+	} {
+		assert.False(t, portableSubmissionComponent(name), "%q should not be portable", name)
+	}
+}
+
+func TestSubmissionZIPName(t *testing.T) {
+	tests := []struct {
+		teamID  uint
+		team    string
+		version int
+		file    string
+		want    string
+	}{
+		{1, "team-3", 1, "other.txt", "team-3_v1/other.txt"},
+		{2, "Blue Team", 1, "Final Report.pdf", "Blue Team_v1/Final Report.pdf"},
+		{3, "blue team", 1, "report.txt", "team-3_v1-2/report.txt"},
+		{3, "blue team", 1, "report.txt", "team-3_v1-3/report.txt"},
+		{3, "blue team", 2, "report.txt", "blue team_v2/report.txt"},
+		{4, "Ops/Blue", 1, "appendix.txt", "team-4_v1/appendix.txt"},
+		{5, "Orange", 1, `logs\report.txt`, "Orange_v1/submission"},
+		{6, "Café", 1, "résumé.txt", "Café_v1/résumé.txt"},
+		{7, "Cafe\u0301", 1, "other.txt", "team-7_v1/other.txt"},
+		{8, "NUL", 1, "LPT1.txt", "team-8_v1/submission"},
+		{9, strings.Repeat("a", 255), 1, "report.txt", "team-9_v1/report.txt"},
+	}
+	usedDirs := make(map[string]struct{})
+	for _, tt := range tests {
+		s := db.SubmissionSchema{
+			TeamID:             tt.teamID,
+			Team:               db.TeamSchema{Name: tt.team},
+			Version:            tt.version,
+			SubmissionFileName: tt.file,
+		}
+		assert.Equal(t, tt.want, submissionZIPName(s, usedDirs))
+	}
 }
