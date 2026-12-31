@@ -1,9 +1,9 @@
 package api
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -20,14 +20,22 @@ import (
 	"golang.org/x/oauth2"
 )
 
+const (
+	oidcPendingTTL = 10 * time.Minute
+	// Pending sign-ins and callbacks share this admission limit.
+	maxOIDCPending = 4096
+)
+
 type oidcState struct {
 	oidcProvider *oidc.Provider
 	oauth2Config *oauth2.Config
 	oidcVerifier *oidc.IDTokenVerifier
 
 	// Session storage for OIDC state and PKCE
-	oidcSessions   map[string]*oidcSession
-	oidcSessionsMu sync.RWMutex
+	oidcSessions   map[string]*list.Element
+	pendingOrder   list.List
+	active         int
+	oidcSessionsMu sync.Mutex
 }
 
 type oidcSession struct {
@@ -100,73 +108,41 @@ func (a *API) InitOIDC() error {
 		oidcProvider: provider,
 		oauth2Config: oauth2Config,
 		oidcVerifier: oidcVerifier,
-		oidcSessions: make(map[string]*oidcSession),
+		oidcSessions: make(map[string]*list.Element),
 	}
 
 	slog.Info("OIDC provider initialized successfully",
 		"issuer", conf.OIDCSettings.OIDCIssuerURL,
 		"client_id", conf.OIDCSettings.OIDCClientID)
 
-	// Clean up old sessions periodically
-	go a.oidc.cleanupOIDCSessions()
-
 	return nil
 }
 
 // OIDCLoginHandler initiates the OIDC authentication flow
 func (a *API) OIDCLoginHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if !a.conf.Current().OIDCSettings.OIDCEnabled {
 		http.Error(w, "OIDC authentication is not enabled", http.StatusNotFound)
 		return
 	}
-
-	// Generate CSRF state
-	state, err := generateRandomString(32)
-	if err != nil {
-		slog.Error("Failed to generate state", "error", err)
-		http.Error(w, "Failed to initiate authentication", http.StatusInternalServerError)
+	if a.oidc == nil {
+		http.Error(w, "OIDC authentication is unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
-	// Generate nonce
-	nonce, err := generateRandomString(32)
-	if err != nil {
-		slog.Error("Failed to generate nonce", "error", err)
-		http.Error(w, "Failed to initiate authentication", http.StatusInternalServerError)
+	state, nonce := randomOIDCValue(), randomOIDCValue()
+	codeVerifier := oauth2.GenerateVerifier()
+
+	if !a.oidc.rememberPending(state, nonce, codeVerifier) {
+		http.Error(w, "Too many pending sign-ins; try again later", http.StatusServiceUnavailable)
 		return
 	}
 
-	// Generate PKCE challenge
-	codeVerifier, err := generateCodeVerifier()
-	if err != nil {
-		slog.Error("Failed to generate code verifier", "error", err)
-		http.Error(w, "Failed to initiate authentication", http.StatusInternalServerError)
-		return
-	}
-
-	codeChallenge := generateCodeChallenge(codeVerifier)
-
-	// Prepare auth URL options
-	authURLOpts := []oauth2.AuthCodeOption{
-		oidc.Nonce(nonce),
-		oauth2.SetAuthURLParam("code_challenge", codeChallenge),
-		oauth2.SetAuthURLParam("code_challenge_method", "S256"),
-	}
-
-	// Store session
-	session := &oidcSession{
-		State:        state,
-		Nonce:        nonce,
-		CodeVerifier: codeVerifier,
-		CreatedAt:    time.Now(),
-	}
-	a.oidc.oidcSessionsMu.Lock()
-	a.oidc.oidcSessions[state] = session
-	a.oidc.oidcSessionsMu.Unlock()
-
-	// Generate authorization URL
-	authURL := a.oidc.oauth2Config.AuthCodeURL(state, authURLOpts...)
-	slog.Info("OIDC login initiated", "redirect_uri", a.oidc.oauth2Config.RedirectURL, "auth_url", authURL)
+	authURL := a.oidc.oauth2Config.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(codeVerifier))
 
 	// Set CSRF cookie
 	http.SetCookie(w, &http.Cookie{
@@ -176,7 +152,7 @@ func (a *API) OIDCLoginHandler(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		Secure:   a.cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   600, // 10 minutes
+		MaxAge:   int(oidcPendingTTL / time.Second),
 	})
 
 	// Redirect to OIDC provider
@@ -185,10 +161,12 @@ func (a *API) OIDCLoginHandler(w http.ResponseWriter, r *http.Request) {
 
 // OIDCCallbackHandler handles the OIDC provider callback
 func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
 	if !a.conf.Current().OIDCSettings.OIDCEnabled {
 		http.Error(w, "OIDC authentication is not enabled", http.StatusNotFound)
+		return
+	}
+	if a.oidc == nil {
+		http.Error(w, "OIDC authentication is unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -219,17 +197,14 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	// Retrieve session
-	a.oidc.oidcSessionsMu.Lock()
-	session, exists := a.oidc.oidcSessions[state]
-	if !exists {
-		a.oidc.oidcSessionsMu.Unlock()
-		slog.Error("Session not found for state", "state", state)
+	session := a.oidc.takePending(state)
+	if session == nil {
 		http.Error(w, "Invalid authentication session", http.StatusBadRequest)
 		return
 	}
-	delete(a.oidc.oidcSessions, state)
-	a.oidc.oidcSessionsMu.Unlock()
+	defer a.oidc.finishPending()
+	ctx, cancel := context.WithDeadline(r.Context(), session.CreatedAt.Add(oidcPendingTTL))
+	defer cancel()
 
 	// Check for errors from provider
 	if errCode := r.URL.Query().Get("error"); errCode != "" {
@@ -248,9 +223,7 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Exchange code for tokens with PKCE verifier
-	oauth2Token, err := a.oidc.oauth2Config.Exchange(ctx, code,
-		oauth2.SetAuthURLParam("code_verifier", session.CodeVerifier),
-	)
+	oauth2Token, err := a.oidc.oauth2Config.Exchange(ctx, code, oauth2.VerifierOption(session.CodeVerifier))
 	if err != nil {
 		slog.Error("Failed to exchange authorization code", "error", err)
 		http.Error(w, "Failed to complete authentication", http.StatusInternalServerError)
@@ -283,7 +256,7 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Verify nonce
 	if claims.Nonce != session.Nonce {
-		slog.Error("Nonce mismatch", "expected", session.Nonce, "got", claims.Nonce)
+		slog.Error("OIDC nonce mismatch")
 		http.Error(w, "Failed to verify authentication", http.StatusInternalServerError)
 		return
 	}
@@ -312,8 +285,6 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		refreshToken = oauth2Token.RefreshToken
 	}
 
-	a.storeOIDCUserInfo(username, groups, roles, expiresAt, refreshToken)
-
 	// Create session cookie with auth source
 	cookieData := map[string]interface{}{
 		"username":   username,
@@ -327,7 +298,15 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookieMaxAge := a.getRefreshTokenExpiry(roles)
+	if ctx.Err() != nil {
+		http.Error(w, "Authentication transaction expired", http.StatusRequestTimeout)
+		return
+	}
+	a.storeOIDCUserInfo(ctx, username, groups, roles, expiresAt, refreshToken)
+	if ctx.Err() != nil {
+		http.Error(w, "Authentication transaction expired", http.StatusRequestTimeout)
+		return
+	}
 
 	// Set session cookie
 	http.SetCookie(w, &http.Cookie{
@@ -337,7 +316,7 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		Secure:   a.cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   cookieMaxAge,
+		MaxAge:   expirySeconds,
 	})
 
 	slog.Info("OIDC authentication successful", "username", username, "roles", roles)
@@ -483,7 +462,7 @@ type OidcUserInfo struct {
 	RefreshToken string
 }
 
-func (a *API) storeOIDCUserInfo(username string, groups []string, roles []string, expiresAt time.Time, refreshToken string) {
+func (a *API) storeOIDCUserInfo(ctx context.Context, username string, groups []string, roles []string, expiresAt time.Time, refreshToken string) {
 	userInfo := &OidcUserInfo{
 		Username:     username,
 		Groups:       groups,
@@ -500,7 +479,6 @@ func (a *API) storeOIDCUserInfo(username string, groups []string, roles []string
 	}
 
 	// Store in Redis with TTL
-	ctx := context.Background()
 	key := fmt.Sprintf("oidc:session:%s", username)
 	ttl := time.Until(expiresAt)
 
@@ -624,7 +602,7 @@ func (a *API) tryRefreshOIDCSession(username string, oldInfo *OidcUserInfo) bool
 		newRefreshToken = oldInfo.RefreshToken // Reuse old refresh token if new one not provided
 	}
 
-	a.storeOIDCUserInfo(username, groups, roles, expiresAt, newRefreshToken)
+	a.storeOIDCUserInfo(ctx, username, groups, roles, expiresAt, newRefreshToken)
 	slog.Info("Successfully refreshed OIDC session", "username", username, "new_expiry", expiresAt.Format(time.RFC3339))
 
 	return true
@@ -701,7 +679,7 @@ func (a *API) FetchUserInfoFromProvider(accessToken string) (*OidcUserInfo, erro
 	// Store in cache for future use with default expiration
 	expirySeconds := a.getRefreshTokenExpiry(roles)
 	expiresAt := time.Now().Add(time.Duration(expirySeconds) * time.Second)
-	a.storeOIDCUserInfo(username, groups, roles, expiresAt, "")
+	a.storeOIDCUserInfo(ctx, username, groups, roles, expiresAt, "")
 
 	return &OidcUserInfo{
 		Username:  username,
@@ -780,43 +758,53 @@ func (a *API) ValidateOIDCToken(token string) (map[string]interface{}, error) {
 	}, nil
 }
 
-// PKCE helpers
-func generateCodeVerifier() (string, error) {
-	// Generate 32 bytes of random data (will be 43 chars when base64url encoded)
-	verifier := make([]byte, 32)
-	if _, err := rand.Read(verifier); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(verifier), nil
+func randomOIDCValue() string {
+	var value [32]byte
+	rand.Read(value[:])
+	return base64.RawURLEncoding.EncodeToString(value[:])
 }
 
-func generateCodeChallenge(verifier string) string {
-	h := sha256.Sum256([]byte(verifier))
-	return base64.RawURLEncoding.EncodeToString(h[:])
-}
+func (o *oidcState) rememberPending(state, nonce, verifier string) bool {
+	o.oidcSessionsMu.Lock()
+	defer o.oidcSessionsMu.Unlock()
 
-// Security helpers
-func generateRandomString(length int) (string, error) {
-	bytes := make([]byte, length)
-	if _, err := rand.Read(bytes); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(bytes), nil
-}
-
-// cleanupOIDCSessions removes expired OIDC sessions
-func (o *oidcState) cleanupOIDCSessions() {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		now := time.Now()
-		o.oidcSessionsMu.Lock()
-		for state, session := range o.oidcSessions {
-			if now.Sub(session.CreatedAt) > 10*time.Minute {
-				delete(o.oidcSessions, state)
-			}
+	now := time.Now()
+	for front := o.pendingOrder.Front(); front != nil; front = o.pendingOrder.Front() {
+		session := front.Value.(*oidcSession)
+		if now.Sub(session.CreatedAt) < oidcPendingTTL {
+			break
 		}
-		o.oidcSessionsMu.Unlock()
+		delete(o.oidcSessions, session.State)
+		o.pendingOrder.Remove(front)
 	}
+	if len(o.oidcSessions)+o.active >= maxOIDCPending {
+		return false
+	}
+	o.oidcSessions[state] = o.pendingOrder.PushBack(&oidcSession{
+		State: state, Nonce: nonce, CodeVerifier: verifier, CreatedAt: now,
+	})
+	return true
+}
+
+func (o *oidcState) takePending(state string) *oidcSession {
+	o.oidcSessionsMu.Lock()
+	defer o.oidcSessionsMu.Unlock()
+
+	entry := o.oidcSessions[state]
+	if entry == nil {
+		return nil
+	}
+	delete(o.oidcSessions, state)
+	session := o.pendingOrder.Remove(entry).(*oidcSession)
+	if time.Since(session.CreatedAt) >= oidcPendingTTL {
+		return nil
+	}
+	o.active++
+	return session
+}
+
+func (o *oidcState) finishPending() {
+	o.oidcSessionsMu.Lock()
+	o.active--
+	o.oidcSessionsMu.Unlock()
 }
