@@ -440,7 +440,7 @@ port = 53
 
 #### Web Check
 
-HTTP/HTTPS request with optional status code and content matching. The check sends browser-style `Accept` and `Accept-Language` headers along with a random `User-Agent`.
+HTTP/HTTPS request with optional status code and content matching. The check sends browser-style `Accept` and `Accept-Language` headers along with a random `User-Agent`. Redirects must keep the original scheme, hostname, and effective port; a redirect to a different origin fails the check.
 
 ```toml
 [[box.web]]
