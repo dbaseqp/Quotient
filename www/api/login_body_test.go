@@ -36,7 +36,7 @@ func TestLoginBodyLimits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := client.Post(server.URL, "application/json", tc.body)
 			require.NoError(t, err)
-			defer res.Body.Close()
+			defer func() { require.NoError(t, res.Body.Close()) }()
 			require.Equal(t, tc.want, res.StatusCode)
 			if tc.want == http.StatusOK {
 				require.NotEmpty(t, res.Cookies())
@@ -48,11 +48,11 @@ func TestLoginBodyLimits(t *testing.T) {
 
 	t.Run("incomplete body reaches read deadline", func(t *testing.T) {
 		body, writer := io.Pipe()
-		defer writer.Close()
+		defer func() { require.NoError(t, writer.Close()) }()
 		go func() { _, _ = io.WriteString(writer, `{"username":`) }()
 		res, err := client.Post(server.URL, "application/json", body)
 		require.NoError(t, err)
-		defer res.Body.Close()
+		defer func() { require.NoError(t, res.Body.Close()) }()
 		require.Equal(t, http.StatusRequestTimeout, res.StatusCode)
 	})
 }
