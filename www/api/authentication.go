@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -85,19 +86,39 @@ func init() {
 	CookieEncoder = securecookie.New(hashKey, blockKey)
 }
 
+const maxLoginBody = 64 << 10
+
 func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 	type Form struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 
-	var form Form
-
-	decoder := json.NewDecoder(r.Body)
-	err := decoder.Decode(&form)
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		WriteInternalError(w, r, "Unable to read login request", err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBody)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		switch {
+		case errors.As(err, &tooLarge):
+			WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "Login request is too large"})
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			WriteJSON(w, http.StatusRequestTimeout, map[string]any{"error": "Login request timed out"})
+		default:
+			WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
+		}
+		return
+	}
+	// The deadline covers body reads, not authentication or the next request.
+	_ = controller.SetReadDeadline(time.Time{})
+
+	var form Form
+	if err := json.Unmarshal(body, &form); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid request body"})
-		slog.Error(err.Error())
 		return
 	}
 
