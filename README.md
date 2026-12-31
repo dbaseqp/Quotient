@@ -306,8 +306,9 @@ ShowAnnouncementsForRedTeam = true    # Red team sees announcements
 
 #### Local Auth
 
-Local usernames must be unique across all role lists. If an account moves to
-another role, sign in again with the credentials for that role.
+Local usernames must be unique across all role lists. Existing local sessions
+require a fresh sign-in after upgrading. If an account moves to another role,
+sign in again with the credentials for that role.
 
 Define local users for each role:
 

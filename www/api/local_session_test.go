@@ -33,7 +33,7 @@ BindAddress = "127.0.0.1"
 		t.Helper()
 		res, err := server.Client().Post(server.URL+"/api/login", "application/json", strings.NewReader(body))
 		require.NoError(t, err)
-		defer res.Body.Close()
+		defer func() { require.NoError(t, res.Body.Close()) }()
 		require.Equal(t, http.StatusOK, res.StatusCode)
 		cookies := res.Cookies()
 		require.Len(t, cookies, 1)

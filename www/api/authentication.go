@@ -168,7 +168,6 @@ func (a *API) Authenticate(w http.ResponseWriter, r *http.Request) (Identity, bo
 		return Identity{}, false
 	}
 
-	// Extract auth source (default to "local" for backward compatibility)
 	authSource := "local"
 	if source, ok := value["authSource"].(string); ok {
 		authSource = source
