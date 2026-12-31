@@ -55,7 +55,7 @@ func TestOIDCCallbackSeparatesSessionsAndLogout(t *testing.T) {
 	store := &fakeRedis{sessions: make(map[string]string)}
 	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
 	rdb.AddHook(store)
-	defer rdb.Close()
+	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
 	cfg := config.OIDCAuthConfig{OIDCEnabled: true, OIDCRedGroups: []string{"red"}, OIDCAdminGroups: []string{"admin"}, OIDCRefreshTokenExpiryAdmin: 172800, OIDCInjectGroups: []string{"inject"}}
 	a := NewAPI(config.NewLive(&config.ConfigSettings{OIDCSettings: cfg}), &engine.ScoringEngine{RedisClient: rdb})
 	a.oidc = &oidcState{
