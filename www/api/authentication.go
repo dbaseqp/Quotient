@@ -130,6 +130,35 @@ func (a *API) Login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) Logout(w http.ResponseWriter, r *http.Request) {
+	a.clearSessionCookie(w)
+	id, _ := IdentityFrom(r.Context())
+	slog.Info("Successful logout", "username", id.Username)
+}
+
+// OIDCLogout revokes the verified cookie's session without resolving its identity.
+// Requests without an OIDC cookie retain the ordinary logout path.
+func (a *API) OIDCLogout(fallback http.HandlerFunc, onSuccess http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, value, _ := readSession(r)
+		source, _ := value["authSource"].(string)
+		if source != "oidc" {
+			fallback(w, r)
+			return
+		}
+		if sessionID, _ := value["oidcSessionID"].(string); sessionID != "" {
+			if err := a.revokeOIDCSession(r.Context(), sessionID); err != nil {
+				WriteInternalError(w, r, "Unable to end OIDC session", err)
+				return
+			}
+		}
+		a.clearSessionCookie(w)
+		if onSuccess != nil {
+			onSuccess(w, r)
+		}
+	}
+}
+
+func (a *API) clearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     COOKIENAME,
 		Value:    "",
@@ -139,16 +168,23 @@ func (a *API) Logout(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		Path:     "/",
 	})
-	id, _ := IdentityFrom(r.Context())
-	slog.Info("Successful logout", "username", id.Username)
 }
 
-// Authenticate resolves the caller from their session cookie. Reports false
-// when the request carries no usable session, or when the identity cannot be
-// resolved, in which case it also clears the cookie unless the failure was a
-// backing store outage. Refreshes the cookie on success.
-func (a *API) Authenticate(w http.ResponseWriter, r *http.Request) (Identity, bool) {
+func readSession(r *http.Request) (*http.Cookie, map[string]any, error) {
 	token, err := r.Cookie(COOKIENAME)
+	if err != nil {
+		return nil, nil, err
+	}
+	var value map[string]any
+	if err := CookieEncoder.Decode(COOKIENAME, token.Value, &value); err != nil {
+		return nil, nil, err
+	}
+	return token, value, nil
+}
+
+// Authenticate clears invalid sessions and refreshes non-OIDC cookies on success.
+func (a *API) Authenticate(w http.ResponseWriter, r *http.Request) (Identity, bool) {
+	token, value, err := readSession(r)
 	if err != nil {
 		if err != http.ErrNoCookie {
 			slog.Error(err.Error())
@@ -156,25 +192,18 @@ func (a *API) Authenticate(w http.ResponseWriter, r *http.Request) (Identity, bo
 		return Identity{}, false
 	}
 
-	var value map[string]any
-	if err := CookieEncoder.Decode(COOKIENAME, token.Value, &value); err != nil {
-		slog.Error(err.Error())
-		return Identity{}, false
+	authSource, ok := value["authSource"].(string)
+	if !ok {
+		authSource = "local"
 	}
-
-	username, ok := value["username"].(string)
-	if !ok || username == "" {
+	username, _ := value["username"].(string)
+	sessionID, _ := value["oidcSessionID"].(string)
+	if authSource != "oidc" && username == "" {
 		slog.Error("session cookie carries no username")
 		return Identity{}, false
 	}
 
-	// Extract auth source (default to "local" for backward compatibility)
-	authSource := "local"
-	if source, ok := value["authSource"].(string); ok {
-		authSource = source
-	}
-
-	id, err := a.resolveIdentity(username, authSource)
+	id, err := a.resolveIdentity(r.Context(), username, authSource, sessionID)
 	if errors.Is(err, errIdentityUnavailable) {
 		// The session may well be valid; keep the cookie so it works again
 		// once the store recovers.
@@ -183,19 +212,13 @@ func (a *API) Authenticate(w http.ResponseWriter, r *http.Request) (Identity, bo
 	}
 	if err != nil {
 		slog.Error(err.Error())
-		http.SetCookie(w, &http.Cookie{
-			Name:     COOKIENAME,
-			Value:    "",
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   a.cookieSecure(),
-			SameSite: http.SameSiteLaxMode,
-			Path:     "/",
-		})
+		a.clearSessionCookie(w)
 		return Identity{}, false
 	}
+	if authSource == "oidc" {
+		return id, true
+	}
 
-	// cookie refresh while still have value
 	http.SetCookie(w, &http.Cookie{
 		Name:     COOKIENAME,
 		Value:    token.Value,

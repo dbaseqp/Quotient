@@ -21,7 +21,6 @@ import (
 )
 
 type oidcState struct {
-	oidcProvider *oidc.Provider
 	oauth2Config *oauth2.Config
 	oidcVerifier *oidc.IDTokenVerifier
 
@@ -97,7 +96,6 @@ func (a *API) InitOIDC() error {
 	})
 
 	a.oidc = &oidcState{
-		oidcProvider: provider,
 		oauth2Config: oauth2Config,
 		oidcVerifier: oidcVerifier,
 		oidcSessions: make(map[string]*oidcSession),
@@ -291,9 +289,8 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 	// Extract user info from claims
 	username, groups, roles := a.extractUserInfoFromClaims(&claims)
 
-	if username == "" {
-		slog.Error("No username found in claims")
-		http.Error(w, "No username in authentication response", http.StatusInternalServerError)
+	if idToken.Subject == "" || username == "" {
+		http.Error(w, "No identity in authentication response", http.StatusUnauthorized)
 		return
 	}
 	if len(roles) == 0 {
@@ -302,23 +299,9 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Use role-based session expiration instead of access token expiry
-	expirySeconds := a.getRefreshTokenExpiry(roles)
-	expiresAt := time.Now().Add(time.Duration(expirySeconds) * time.Second)
-
-	// Store refresh token if available
-	refreshToken := ""
-	if oauth2Token.RefreshToken != "" {
-		refreshToken = oauth2Token.RefreshToken
-	}
-
-	a.storeOIDCUserInfo(username, groups, roles, expiresAt, refreshToken)
-
-	// Create session cookie with auth source
-	cookieData := map[string]interface{}{
-		"username":   username,
-		"authSource": "oidc",
-	}
+	expirySeconds := a.oidcSessionLifetimeSeconds(roles)
+	sessionID := rand.Text()
+	cookieData := map[string]any{"authSource": "oidc", "oidcSessionID": sessionID}
 
 	encodedCookie, err := CookieEncoder.Encode(COOKIENAME, cookieData)
 	if err != nil {
@@ -327,7 +310,16 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cookieMaxAge := a.getRefreshTokenExpiry(roles)
+	info := OidcUserInfo{
+		Username:  username,
+		Groups:    groups,
+		Roles:     roles,
+		ExpiresAt: time.Now().Add(time.Duration(expirySeconds) * time.Second),
+	}
+	if err := a.storeOIDCUserInfo(ctx, sessionID, info); err != nil {
+		WriteInternalError(w, r, "Failed to persist session", err)
+		return
+	}
 
 	// Set session cookie
 	http.SetCookie(w, &http.Cookie{
@@ -337,7 +329,7 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		Secure:   a.cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   cookieMaxAge,
+		MaxAge:   expirySeconds,
 	})
 
 	slog.Info("OIDC authentication successful", "username", username, "roles", roles)
@@ -349,41 +341,6 @@ func (a *API) OIDCCallbackHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Redirect(w, r, redirectURL, http.StatusSeeOther)
-}
-
-// OIDCLogoutHandler handles OIDC logout
-func (a *API) OIDCLogoutHandler(w http.ResponseWriter, r *http.Request) {
-
-	// Clear session cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     COOKIENAME,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   a.cookieSecure(),
-		SameSite: http.SameSiteStrictMode,
-	})
-
-	// Check if provider supports end session endpoint
-	var endSessionURL string
-	if a.conf.Current().OIDCSettings.OIDCEnabled && a.oidc.oidcProvider != nil {
-		// Try to get end session endpoint from provider metadata
-		var claims struct {
-			EndSessionEndpoint string `json:"end_session_endpoint"`
-		}
-		if err := a.oidc.oidcProvider.Claims(&claims); err == nil && claims.EndSessionEndpoint != "" {
-			endSessionURL = claims.EndSessionEndpoint
-		}
-	}
-
-	if endSessionURL != "" {
-		// Redirect to provider's logout endpoint
-		http.Redirect(w, r, endSessionURL, http.StatusFound)
-	} else {
-		// Redirect to login page
-		http.Redirect(w, r, "/auth", http.StatusFound)
-	}
 }
 
 func (a *API) mapGroupsToRoles(groups []string) []string {
@@ -441,7 +398,7 @@ func matchesGroup(userGroups []string, configGroup string) bool {
 	return slices.Contains(userGroups, configGroup)
 }
 
-func (a *API) getRefreshTokenExpiry(roles []string) int {
+func (a *API) oidcSessionLifetimeSeconds(roles []string) int {
 	conf := a.conf.Current()
 	defaultExpiry := 86400 // 24 hours in seconds
 
@@ -474,168 +431,67 @@ func (a *API) getRefreshTokenExpiry(roles []string) int {
 	return expiry
 }
 
-// OIDC user session storage (stored in Redis)
 type OidcUserInfo struct {
-	Username     string
-	Groups       []string
-	Roles        []string
-	ExpiresAt    time.Time
-	RefreshToken string
+	Username  string
+	Groups    []string
+	Roles     []string
+	ExpiresAt time.Time
 }
 
-func (a *API) storeOIDCUserInfo(username string, groups []string, roles []string, expiresAt time.Time, refreshToken string) {
-	userInfo := &OidcUserInfo{
-		Username:     username,
-		Groups:       groups,
-		Roles:        roles,
-		ExpiresAt:    expiresAt,
-		RefreshToken: refreshToken,
-	}
+const oidcSessionPrefix = "oidc:session:v2:"
 
-	// Serialize to JSON
-	data, err := json.Marshal(userInfo)
-	if err != nil {
-		slog.Error("Failed to marshal OIDC user info", "username", username, "error", err)
-		return
-	}
-
-	// Store in Redis with TTL
-	ctx := context.Background()
-	key := fmt.Sprintf("oidc:session:%s", username)
-	ttl := time.Until(expiresAt)
-
-	if a.eng != nil && a.eng.RedisClient != nil {
-		err = a.eng.RedisClient.Set(ctx, key, data, ttl).Err()
-		if err != nil {
-			slog.Error("Failed to store OIDC session in Redis", "username", username, "error", err)
-			return
-		}
-		slog.Debug("Stored OIDC user session in Redis", "username", username, "expires_at", expiresAt.Format(time.RFC3339), "expires_in_hours", time.Until(expiresAt).Hours())
-	} else {
-		slog.Warn("Redis client not available, OIDC session not persisted", "username", username)
-	}
-}
-
-// GetOIDCUserInfo reads a user's OIDC session. Reports false with a nil error
-// when the user has no live session; a non-nil error means Redis could not be
-// read, which says nothing about the session.
-func (a *API) GetOIDCUserInfo(username string) (*OidcUserInfo, bool, error) {
-	// Try to get from Redis
+func (a *API) revokeOIDCSession(ctx context.Context, sessionID string) error {
 	if a.eng == nil || a.eng.RedisClient == nil {
-		slog.Warn("Redis client not available, cannot retrieve OIDC session", "username", username)
-		return nil, false, nil
+		return errors.New("OIDC session store unavailable")
 	}
-
-	ctx := context.Background()
-	key := fmt.Sprintf("oidc:session:%s", username)
-
-	// Attempt to retrieve from Redis
-	data, err := a.eng.RedisClient.Get(ctx, key).Result()
-	if errors.Is(err, redis.Nil) {
-		slog.Debug("OIDC user not found in Redis", "username", username)
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to retrieve OIDC session for %q from Redis: %w", username, err)
-	}
-
-	// Deserialize from JSON
-	var info OidcUserInfo
-	if err := json.Unmarshal([]byte(data), &info); err != nil {
-		slog.Error("Failed to unmarshal OIDC user info", "username", username, "error", err)
-		// Delete corrupted data
-		a.eng.RedisClient.Del(ctx, key)
-		return nil, false, nil
-	}
-
-	// Check if session has expired (Redis TTL should handle this, but double-check)
-	if time.Now().After(info.ExpiresAt) {
-		slog.Info("OIDC session expired", "username", username, "expired_at", info.ExpiresAt.Format(time.RFC3339))
-		a.eng.RedisClient.Del(ctx, key)
-
-		// Try to refresh using refresh token if available
-		if info.RefreshToken != "" {
-			if refreshed := a.tryRefreshOIDCSession(username, &info); refreshed {
-				return a.GetOIDCUserInfo(username) // Recursive call to get refreshed session
-			}
-		}
-
-		return nil, false, nil
-	}
-
-	return &info, true, nil
+	return a.eng.RedisClient.Del(ctx, oidcSessionPrefix+sessionID).Err()
 }
 
-// tryRefreshOIDCSession attempts to refresh an OIDC session using the refresh token
-func (a *API) tryRefreshOIDCSession(username string, oldInfo *OidcUserInfo) bool {
-	if a.oidc == nil || oldInfo.RefreshToken == "" {
-		return false
+func (a *API) storeOIDCUserInfo(ctx context.Context, sessionID string, info OidcUserInfo) error {
+	if a.eng == nil || a.eng.RedisClient == nil {
+		return errors.New("OIDC session store unavailable")
 	}
-
-	ctx := context.Background()
-
-	// Create a token with the refresh token
-	token := &oauth2.Token{
-		RefreshToken: oldInfo.RefreshToken,
+	ttl := time.Until(info.ExpiresAt)
+	if ttl <= 0 {
+		return errors.New("OIDC session duration must be positive")
 	}
-
-	// Use the token source to get a fresh token
-	tokenSource := a.oidc.oauth2Config.TokenSource(ctx, token)
-	newToken, err := tokenSource.Token()
+	data, err := json.Marshal(info)
 	if err != nil {
-		slog.Warn("Failed to refresh OIDC token", "username", username, "error", err)
-		return false
+		return err
 	}
+	return a.eng.RedisClient.Set(ctx, oidcSessionPrefix+sessionID, data, ttl).Err()
+}
 
-	// Extract and verify the new ID token
-	rawIDToken, ok := newToken.Extra("id_token").(string)
-	if !ok {
-		slog.Warn("No ID token in refreshed response", "username", username)
-		return false
+// A missing record is not a store outage: callers should clear only an invalid session.
+func (a *API) oidcUserInfo(ctx context.Context, sessionID string) (*OidcUserInfo, error) {
+	if sessionID == "" {
+		return nil, nil
 	}
-
-	idToken, err := a.oidc.oidcVerifier.Verify(ctx, rawIDToken)
+	if a.eng == nil || a.eng.RedisClient == nil {
+		return nil, errors.New("OIDC session store unavailable")
+	}
+	data, err := a.eng.RedisClient.Get(ctx, oidcSessionPrefix+sessionID).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
 	if err != nil {
-		slog.Warn("Failed to verify refreshed ID token", "username", username, "error", err)
-		return false
+		return nil, err
 	}
-
-	// Extract claims
-	var claims IDTokenClaims
-	if err := idToken.Claims(&claims); err != nil {
-		slog.Warn("Failed to extract claims from refreshed token", "username", username, "error", err)
-		return false
+	var info OidcUserInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		slog.Error("Invalid OIDC session data", "error", err)
+		return nil, nil
 	}
-
-	// Extract user info from new claims
-	newUsername, groups, roles := a.extractUserInfoFromClaims(&claims)
-	if newUsername != username {
-		slog.Error("Username mismatch after refresh", "expected", username, "got", newUsername)
-		return false
+	if !time.Now().Before(info.ExpiresAt) {
+		return nil, nil
 	}
-
-	// Calculate new expiration
-	expirySeconds := a.getRefreshTokenExpiry(roles)
-	expiresAt := time.Now().Add(time.Duration(expirySeconds) * time.Second)
-
-	// Store the refreshed session
-	newRefreshToken := newToken.RefreshToken
-	if newRefreshToken == "" {
-		newRefreshToken = oldInfo.RefreshToken // Reuse old refresh token if new one not provided
-	}
-
-	a.storeOIDCUserInfo(username, groups, roles, expiresAt, newRefreshToken)
-	slog.Info("Successfully refreshed OIDC session", "username", username, "new_expiry", expiresAt.Format(time.RFC3339))
-
-	return true
+	return &info, nil
 }
 
 // extractUserInfoFromClaims extracts username, groups, and roles from OIDC claims
 func (a *API) extractUserInfoFromClaims(claims *IDTokenClaims) (username string, groups []string, roles []string) {
 	// Extract username
 	username = claims.PreferredUsername
-	// The username keys the session, so an email nobody verified must not
-	// become it: anyone could claim another user's address.
 	if username == "" && claims.EmailVerified {
 		username = claims.Email
 	}
@@ -671,44 +527,6 @@ func (a *API) extractUserInfoFromClaims(claims *IDTokenClaims) (username string,
 	roles = a.mapGroupsToRoles(groups)
 
 	return username, groups, roles
-}
-
-// FetchUserInfoFromProvider fetches user info from the OIDC provider using an access token
-func (a *API) FetchUserInfoFromProvider(accessToken string) (*OidcUserInfo, error) {
-	if a.oidc == nil {
-		return nil, errors.New("OIDC state not initialized")
-	}
-
-	ctx := context.Background()
-
-	// Call the UserInfo endpoint
-	userInfo, err := a.oidc.oidcProvider.UserInfo(ctx, oauth2.StaticTokenSource(&oauth2.Token{
-		AccessToken: accessToken,
-	}))
-	if err != nil {
-		return nil, fmt.Errorf("failed to get user info: %w", err)
-	}
-
-	// Parse claims
-	var claims IDTokenClaims
-	if err := userInfo.Claims(&claims); err != nil {
-		return nil, fmt.Errorf("failed to parse claims: %w", err)
-	}
-
-	// Extract user info using common function
-	username, groups, roles := a.extractUserInfoFromClaims(&claims)
-
-	// Store in cache for future use with default expiration
-	expirySeconds := a.getRefreshTokenExpiry(roles)
-	expiresAt := time.Now().Add(time.Duration(expirySeconds) * time.Second)
-	a.storeOIDCUserInfo(username, groups, roles, expiresAt, "")
-
-	return &OidcUserInfo{
-		Username:  username,
-		Groups:    groups,
-		Roles:     roles,
-		ExpiresAt: expiresAt,
-	}, nil
 }
 
 // ValidateOIDCToken validates an OIDC token (used for API authentication)

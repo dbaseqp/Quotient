@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeRedis answers GET from sessions, or fails every command while down.
+// fakeRedis keeps session records in memory and fails commands while down.
 // Commands never reach the network.
 type fakeRedis struct {
 	down     bool
@@ -38,6 +38,14 @@ func (f *fakeRedis) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			cmd.SetErr(err)
 			return err
 		}
+		switch cmd.Name() {
+		case "set":
+			f.sessions[cmd.Args()[1].(string)] = string(cmd.Args()[2].([]byte))
+			return nil
+		case "del":
+			delete(f.sessions, cmd.Args()[1].(string))
+			return nil
+		}
 		get, ok := cmd.(*redis.StringCmd)
 		if !ok || cmd.Name() != "get" {
 			return nil
@@ -56,22 +64,18 @@ func (f *fakeRedis) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Pr
 	return next
 }
 
-// authenticateOIDC runs Authenticate with an OIDC session cookie for username
-// and reports whether it succeeded and whether it cleared the cookie.
-func authenticateOIDC(t *testing.T, a *API, username string) (ok, cleared bool) {
+func authenticateOIDC(t *testing.T, a *API, cookie *http.Cookie) (id Identity, ok, cleared bool) {
 	t.Helper()
-	value, err := CookieEncoder.Encode(COOKIENAME, map[string]any{"username": username, "authSource": "oidc"})
-	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodGet, "/api/injects", nil)
-	req.AddCookie(&http.Cookie{Name: COOKIENAME, Value: value})
+	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
-	_, ok = a.Authenticate(rec, req)
+	id, ok = a.Authenticate(rec, req)
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == COOKIENAME && (c.MaxAge < 0 || c.Value == "") {
 			cleared = true
 		}
 	}
-	return ok, cleared
+	return id, ok, cleared
 }
 
 // A Redis outage is not an expired session: it must not log OIDC users out,
@@ -80,21 +84,27 @@ func authenticateOIDC(t *testing.T, a *API, username string) (ok, cleared bool) 
 func TestRedisErrorKeepsOIDCSession(t *testing.T) {
 	session, err := json.Marshal(OidcUserInfo{Username: "alice", Roles: []string{"admin"}, ExpiresAt: time.Now().Add(time.Hour)})
 	require.NoError(t, err)
-	fake := &fakeRedis{down: true, sessions: map[string]string{"oidc:session:alice": string(session)}}
+	fake := &fakeRedis{down: true, sessions: map[string]string{oidcSessionPrefix + "alice-session": string(session)}}
 	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
 	rdb.AddHook(fake)
 	t.Cleanup(func() { _ = rdb.Close() })
 	a := NewAPI(config.NewLive(&config.ConfigSettings{}), &engine.ScoringEngine{RedisClient: rdb})
 
-	ok, cleared := authenticateOIDC(t, a, "alice")
+	cookie := func(sessionID string) *http.Cookie {
+		t.Helper()
+		value, err := CookieEncoder.Encode(COOKIENAME, map[string]any{"oidcSessionID": sessionID, "authSource": "oidc"})
+		require.NoError(t, err)
+		return &http.Cookie{Name: COOKIENAME, Value: value}
+	}
+	_, ok, cleared := authenticateOIDC(t, a, cookie("alice-session"))
 	assert.False(t, ok, "identity cannot be resolved while Redis is down")
 	assert.False(t, cleared, "Redis outage cleared the OIDC session cookie (user logged out)")
 
 	fake.down = false
-	ok, _ = authenticateOIDC(t, a, "alice")
+	_, ok, _ = authenticateOIDC(t, a, cookie("alice-session"))
 	assert.True(t, ok, "session works again once Redis is back")
 
-	ok, cleared = authenticateOIDC(t, a, "bob")
+	_, ok, cleared = authenticateOIDC(t, a, cookie("missing-session"))
 	assert.False(t, ok)
 	assert.True(t, cleared, "a missing OIDC session still clears the cookie")
 }
