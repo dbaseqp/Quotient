@@ -120,6 +120,11 @@ func (a *API) InitOIDC() error {
 
 // OIDCLoginHandler initiates the OIDC authentication flow
 func (a *API) OIDCLoginHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if !a.conf.Current().OIDCSettings.OIDCEnabled {
 		http.Error(w, "OIDC authentication is not enabled", http.StatusNotFound)
 		return

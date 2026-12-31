@@ -44,6 +44,11 @@ func TestOIDCPendingAdmissionAndExpiry(t *testing.T) {
 		return rec.Body.String()
 	}
 
+	head := httptest.NewRecorder()
+	a.OIDCLoginHandler(head, httptest.NewRequest(http.MethodHead, "/auth/oidc/login", nil))
+	require.Equal(t, http.StatusMethodNotAllowed, head.Code)
+	require.Empty(t, head.Header().Get("Set-Cookie"))
+
 	admitted := start()
 	require.Equal(t, http.StatusFound, admitted.Code)
 	cookies := admitted.Result().Cookies()
