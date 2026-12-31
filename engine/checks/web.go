@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -45,6 +46,8 @@ func randomAcceptLanguage() string {
 	return webAcceptLanguages[rand.IntN(len(webAcceptLanguages))] // #nosec G404 -- non-crypto selection of header value
 }
 
+var errWebRedirectOrigin = errors.New("web check redirect changed origin")
+
 func checkWebRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -54,7 +57,7 @@ func checkWebRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != first.Scheme ||
 		!sameWebHostname(req.URL.Hostname(), first.Hostname()) ||
 		webEffectivePort(req.URL) != webEffectivePort(first) {
-		return errors.New("web check redirect changed origin")
+		return errWebRedirectOrigin
 	}
 	return nil
 }
@@ -64,10 +67,13 @@ func sameWebHostname(a, b string) bool {
 		return true
 	}
 
-	// IPv6 zone names are case-sensitive; only fold ASCII in the hostname.
-	a, aZone, aHasZone := strings.Cut(a, "%")
-	b, bZone, bHasZone := strings.Cut(b, "%")
-	if aZone != bZone || aHasZone != bHasZone || len(a) != len(b) {
+	if strings.Contains(a, ":") || strings.Contains(b, ":") {
+		// netip compares address bytes and the exact, case-sensitive zone.
+		x, errA := netip.ParseAddr(a)
+		y, errB := netip.ParseAddr(b)
+		return errA == nil && errB == nil && x == y
+	}
+	if len(a) != len(b) {
 		return false
 	}
 	for i := range len(a) {
@@ -142,7 +148,9 @@ func (c Web) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		resp, err := client.Do(req) // #nosec G704 -- initial target is admin-configured; redirects stay on its origin
 		if err != nil {
 			checkResult.Error = "web request errored out"
-			if strings.Contains(err.Error(), "Client.Timeout exceeded") {
+			if errors.Is(err, errWebRedirectOrigin) {
+				checkResult.Debug = errWebRedirectOrigin.Error()
+			} else if strings.Contains(err.Error(), "Client.Timeout exceeded") {
 				checkResult.Debug = fmt.Sprintf("HTTP request to %s timed out after %v (TCP connection may have succeeded but server did not respond)", requestURL, clientTimeout)
 			} else {
 				checkResult.Debug = err.Error() + " for url " + u.Path

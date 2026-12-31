@@ -81,6 +81,9 @@ func TestWebRedirectOrigin(t *testing.T) {
 		{"different scheme on same port", "http://service.example:8080/start", "https://service.example:8080/final", false},
 		{"different hostname", "http://service.example/start", "http://other.example/final", false},
 		{"different effective port", "http://service.example:8080/start", "http://service.example/final", false},
+		{"equivalent IPv6 address", "http://[::1]/start", "http://[0:0:0:0:0:0:0:1]/final", true},
+		{"equivalent IPv6 address with same zone", "http://[fe80::1%25lan]/start", "http://[fe80:0:0:0:0:0:0:1%25lan]/final", true},
+		{"different IPv6 address", "http://[::1]/start", "http://[::2]/final", false},
 		{"different IPv6 zone", "http://[fe80::1%25lan]/start", "http://[fe80::1%25LAN]/final", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
