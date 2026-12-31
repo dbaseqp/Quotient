@@ -168,13 +168,13 @@ func (a *API) Authenticate(w http.ResponseWriter, r *http.Request) (Identity, bo
 		return Identity{}, false
 	}
 
-	// Extract auth source (default to "local" for backward compatibility)
 	authSource := "local"
 	if source, ok := value["authSource"].(string); ok {
 		authSource = source
 	}
 
-	id, err := a.resolveIdentity(username, authSource)
+	localRole, _ := value["localRole"].(string)
+	id, err := a.resolveIdentity(username, authSource, localRole)
 	if errors.Is(err, errIdentityUnavailable) {
 		// The session may well be valid; keep the cookie so it works again
 		// once the store recovers.
@@ -211,24 +211,9 @@ func (a *API) Authenticate(w http.ResponseWriter, r *http.Request) (Identity, bo
 
 func (a *API) auth(username string, password string) (map[string]any, error) {
 	conf := a.conf.Current()
-	for _, admin := range conf.Admin {
-		if username == admin.Name && password == admin.Pw {
-			return map[string]any{"username": username, "authSource": "local"}, nil
-		}
-	}
-	for _, team := range conf.Team {
-		if username == team.Name && password == team.Pw {
-			return map[string]any{"username": username, "authSource": "local"}, nil
-		}
-	}
-	for _, red := range conf.Red {
-		if username == red.Name && password == red.Pw {
-			return map[string]any{"username": username, "authSource": "local"}, nil
-		}
-	}
-	for _, inject := range conf.Inject {
-		if username == inject.Name && password == inject.Pw {
-			return map[string]any{"username": username, "authSource": "local"}, nil
+	for role, user := range conf.LocalUsers {
+		if username == user.Name && password == user.Pw {
+			return map[string]any{"username": username, "authSource": "local", "localRole": role}, nil
 		}
 	}
 

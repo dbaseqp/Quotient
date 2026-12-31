@@ -104,7 +104,7 @@ var errIdentityUnavailable = errors.New("identity temporarily unavailable")
 
 // resolveIdentity turns an authenticated username and auth source into roles
 // and a team.
-func (a *API) resolveIdentity(username string, authSource string) (Identity, error) {
+func (a *API) resolveIdentity(username, authSource, localRole string) (Identity, error) {
 	id := Identity{Username: username}
 
 	// teamFor carries what this auth source needs to pick the team: the OIDC
@@ -131,11 +131,11 @@ func (a *API) resolveIdentity(username string, authSource string) (Identity, err
 		}
 
 	case "local":
-		roles := a.localRoles(username)
-		if len(roles) == 0 {
-			return Identity{}, errors.New("local user has no roles")
+		role := a.localRole(username)
+		if role == "" || role != localRole {
+			return Identity{}, errors.New("local account role does not match session; sign in again")
 		}
-		id.Roles = roles
+		id.Roles = []string{role}
 		// A local team account's username is the team name.
 		teamFor = teamNamed(username)
 
@@ -269,30 +269,13 @@ func (a *API) mapOIDCUserToTeam(teams []db.TeamSchema, userGroups []string) *db.
 	return nil
 }
 
-func (a *API) localRoles(username string) []string {
-	conf := a.conf.Current()
-	roles := make([]string, 0)
-	for _, admin := range conf.Admin {
-		if username == admin.Name {
-			roles = append(roles, "admin")
+func (a *API) localRole(username string) string {
+	for role, user := range a.conf.Current().LocalUsers {
+		if username == user.Name {
+			return role
 		}
 	}
-	for _, red := range conf.Red {
-		if username == red.Name {
-			roles = append(roles, "red")
-		}
-	}
-	for _, team := range conf.Team {
-		if username == team.Name {
-			roles = append(roles, "team")
-		}
-	}
-	for _, inject := range conf.Inject {
-		if username == inject.Name {
-			roles = append(roles, "inject")
-		}
-	}
-	return roles
+	return ""
 }
 
 // ldapRoles reads the roles of an LDAP account from its group memberships.

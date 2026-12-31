@@ -220,6 +220,30 @@ type Red User
 type Team User
 type Inject User
 
+// LocalUsers yields each configured local account and its role.
+func (conf *ConfigSettings) LocalUsers(yield func(string, User) bool) {
+	for _, admin := range conf.Admin {
+		if !yield("admin", User(admin)) {
+			return
+		}
+	}
+	for _, team := range conf.Team {
+		if !yield("team", User(team)) {
+			return
+		}
+	}
+	for _, red := range conf.Red {
+		if !yield("red", User(red)) {
+			return
+		}
+	}
+	for _, inject := range conf.Inject {
+		if !yield("inject", User(inject)) {
+			return
+		}
+	}
+}
+
 type Box struct {
 	Name string
 	IP   string
@@ -271,7 +295,7 @@ func (conf *ConfigSettings) SetConfig(path string) error {
 
 	// check the configuration and set defaults
 	if err := checkConfig(&tempConf); err != nil {
-		return fmt.Errorf("configuration file ("+path+") is invalid:", err)
+		return fmt.Errorf("configuration file (%s) is invalid: %w", path, err)
 	}
 
 	// if we're here, the config is valid
@@ -323,25 +347,18 @@ func checkConfig(conf *ConfigSettings) error {
 		}
 	}
 
-	// check top level configs
-	for _, admin := range conf.Admin {
-		if admin.Name == "" || admin.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("admin "+admin.Name+" missing required property"))
+	localNames := make(map[string]string)
+	for role, user := range conf.LocalUsers {
+		if user.Name == "" || user.Pw == "" {
+			errResult = errors.Join(errResult, fmt.Errorf("%s %q missing required property", role, user.Name))
 		}
-	}
-	for _, red := range conf.Red {
-		if red.Name == "" || red.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("red "+red.Name+" missing required property"))
+		if user.Name == "" {
+			continue
 		}
-	}
-	for _, team := range conf.Team {
-		if team.Name == "" || team.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("team "+team.Name+" missing required property"))
-		}
-	}
-	for _, inject := range conf.Inject {
-		if inject.Name == "" || inject.Pw == "" {
-			errResult = errors.Join(errResult, errors.New("inject "+inject.Name+" missing required property"))
+		if other, exists := localNames[user.Name]; exists {
+			errResult = errors.Join(errResult, fmt.Errorf("duplicate local username %q (%s and %s)", user.Name, other, role))
+		} else {
+			localNames[user.Name] = role
 		}
 	}
 
